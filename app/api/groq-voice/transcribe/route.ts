@@ -33,12 +33,23 @@ export async function POST(request: Request) {
       return Response.json({ error: "No audio file received" }, { status: 400 });
     }
 
+    // Optional target language (language practice). Only simple ISO-639-1
+    // codes are forwarded; anything else is ignored.
+    const rawLanguage = form.get("language");
+    const language =
+      typeof rawLanguage === "string" && /^[a-zA-Z]{2,3}$/.test(rawLanguage.trim())
+        ? rawLanguage.trim().toLowerCase()
+        : "";
+
     const groqForm = new FormData();
     groqForm.append("file", file, "audio.wav");
     groqForm.append("model", STT_MODEL);
     groqForm.append("response_format", "json");
-    // Prompt nudges Whisper toward clean interview-style transcripts.
-    if (process.env.GROQ_STT_PROMPT) {
+    if (language) {
+      groqForm.append("language", language);
+    } else if (process.env.GROQ_STT_PROMPT) {
+      // Prompt nudges Whisper toward clean interview-style transcripts.
+      // Skipped in language practice so it does not bias other languages.
       groqForm.append("prompt", process.env.GROQ_STT_PROMPT);
     }
 

@@ -11,10 +11,16 @@ const Layout = async ({ children }: { children: ReactNode }) => {
 
   return (
     <div className="root-layout">
-      <nav>
+      <nav className="flex items-center justify-between w-full">
         <Link href="/" className="flex items-center gap-2">
           <Image src="/logo.svg" alt="MockMate Logo" width={38} height={32} />
           <h2 className="text-primary-100">PrepWise</h2>
+        </Link>
+        <Link
+          href="/practice"
+          className="text-sm font-medium text-light-100 transition-colors hover:text-primary-100"
+        >
+          Practice a Language
         </Link>
       </nav>
 

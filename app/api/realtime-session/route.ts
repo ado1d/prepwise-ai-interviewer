@@ -1,7 +1,17 @@
 import { getCurrentUser } from "@/lib/actions/auth.action";
 import { interviewDesigner, interviewer } from "@/constants";
 import { resolveProvider } from "@/lib/voice/config";
+import {
+  buildInstructions,
+  type AssistantConfig,
+} from "@/lib/voice/instructions";
 import type { GeminiFunctionDeclaration, GeminiToolList, VoiceSetupPayload } from "@/lib/voice/types";
+import {
+  findPracticeLanguage,
+  resolveNativeLanguageName,
+  resolvePracticeLevel,
+} from "@/lib/language/languages";
+import { buildLanguagePracticeInstructions } from "@/lib/language/prompt";
 
 // Defaults; override via .env.local if OpenAI renames models.
 // GA Realtime API (post-June-2026): ephemeral tokens come from
@@ -12,94 +22,11 @@ const REALTIME_MODEL =
 const TRANSCRIBE_MODEL =
   process.env.OPENAI_TRANSCRIBE_MODEL || "gpt-transcribe";
 
-type SessionType = "generate" | "interview";
+type SessionType = "generate" | "interview" | "language";
 
-interface AssistantConfig {
-  voice: string;
-  geminiVoice: string;
-  firstMessage: string;
-  systemPrompt: string;
-}
-
-function buildInstructions(
-  config: AssistantConfig,
-  type: SessionType,
-  questions: string[],
-  preferences?: InterviewPreferences
-): string {
-  let instructions = config.systemPrompt;
-
-  if (type !== "generate") {
-    const questionsBlock = questions.length
-      ? questions
-          .map((question, index) => `${index + 1}. ${question}`)
-          .join("\n")
-      : "Ask relevant questions about the candidate's background, skills, and motivation for the role.";
-
-    instructions = `${config.systemPrompt}
-
-QUESTIONS FOR THIS INTERVIEW (ask them one at a time, in this order):
-${questionsBlock}`;
-  }
-
-  // Advanced preferences (generate flow only). Strictly additive: when all
-  // fields are empty this block is omitted entirely so behaviour is unchanged.
-  if (type === "generate" && preferences) {
-    const interviewType = preferences.interviewType?.trim() ?? "";
-    const questionPreference = preferences.questionPreference?.trim() ?? "";
-    const resumeText = preferences.resumeText?.trim() ?? "";
-
-    if (interviewType || questionPreference || resumeText) {
-      const prefLines: string[] = [];
-      if (interviewType) {
-        prefLines.push(
-          `- Interview category: "${interviewType}". ALREADY chosen by the user. Map it to the closest createInterview type (Behavioral, Technical, Mixed or Leadership).`
-        );
-      }
-      if (questionPreference) {
-        prefLines.push(
-          `- Question focus: "${questionPreference}". ALREADY stated by the user. The questions will be generated to match it.`
-        );
-      }
-      if (resumeText) {
-        // Trim very long resumes so the system prompt stays manageable.
-        const resume = resumeText.slice(0, 4000);
-        prefLines.push(
-          `- CV/resume uploaded (text below). Infer the role, experience level and technologies from it. Never read it back to the user.`
-        );
-        prefLines.push(`<resume>${resume}</resume>`);
-      }
-
-      // When preferences exist, every required createInterview field has a
-      // pre-approved default, so the assistant never has to interrogate the
-      // user for "missing" details.
-      const roleDefault = interviewType || "General Practice";
-
-      instructions += `
-
-USER ADVANCED PREFERENCES — the user filled these in a form BEFORE the call. Every item is a confirmed fact, NOT a conversation topic:
-${prefLines.join("\n")}
-
-REVISED SETUP PROCEDURE — this OVERRIDES the numbered collection steps above:
-1. Do NOT ask the user for the role, experience level, interview type, techstack or question focus. Asking for any of these is a FAILURE — they were already answered in the form.
-2. Open with ONE short, warm greeting that proves you understood their setup, e.g. "Hi! I'm Nexa — a ${interviewType || "tailored"} interview with the kind of questions you asked for is ready to set up."
-3. You may ask AT MOST ONE short confirmation question such as "Shall we start with about 5 questions?" — nothing else. If the user's reply requests a small change, incorporate it.
-4. Defaults are PRE-APPROVED, so never wait for information you were not given: role = "${roleDefault}" (or the role their resume points to), level = "Mid", amount = 5, techstack = [] unless known. The createInterview role parameter accepts any descriptive string — the default is always acceptable.
-5. The instant the user confirms (or asks for a change), call createInterview IMMEDIATELY with the preference-derived type, the role from step 4, level "Mid" unless stated, and the agreed amount (default 5). Then tell them the interview is ready and you are taking them to it.
-6. Speak at most three short sentences in total before the interview is created.`;
-
-      // The generic hardcoded first message is intentionally NOT appended when
-      // preferences exist; the model greets based on the guidance above.
-      return instructions;
-    }
-  }
-
-  instructions += `
-
-Begin the conversation by saying exactly this first message: "${config.firstMessage}"`;
-
-  return instructions;
-}
+// Voices used by the Language Practice coach. The prompt is built dynamically
+// per target language, so only the voice selection lives here.
+const LANGUAGE_COACH_VOICES = { voice: "sage", geminiVoice: "Aoede" };
 
 /**
  * Shared JSON schema for the createInterview function (used by both
@@ -165,29 +92,75 @@ export async function POST(request: Request) {
     }
 
     const body = await request.json().catch(() => ({}));
-    const type: SessionType = body.type === "generate" ? "generate" : "interview";
+    const rawType = body.type;
+    const type: SessionType =
+      rawType === "generate"
+        ? "generate"
+        : rawType === "language"
+          ? "language"
+          : "interview";
     const questions: string[] = Array.isArray(body.questions) ? body.questions : [];
     const provider = resolveProvider(body.provider);
     const isGenerate = type === "generate";
-    const config: AssistantConfig = isGenerate ? interviewDesigner : interviewer;
+    const isLanguage = type === "language";
 
-    // Advanced preferences (generate flow only). Coerce to a safe shape; an
-    // empty/absent object leaves the instructions untouched.
-    const preferences: InterviewPreferences | undefined = isGenerate
-      ? {
-          interviewType: typeof body.preferences?.interviewType === "string" ? body.preferences.interviewType : undefined,
-          questionPreference:
-            typeof body.preferences?.questionPreference === "string"
-              ? body.preferences.questionPreference
-              : undefined,
-          resumeText:
-            typeof body.preferences?.resumeText === "string"
-              ? body.preferences.resumeText
-              : undefined,
-        }
-      : undefined;
+    let config: AssistantConfig;
+    let instructions: string;
+    let speechLanguage: string | undefined;
+    let targetLanguage: string | undefined;
 
-    const instructions = buildInstructions(config, type, questions, preferences);
+    if (isLanguage) {
+      const language = findPracticeLanguage(body.language);
+      if (!language) {
+        return Response.json({ error: "Unsupported language" }, { status: 400 });
+      }
+      const level = resolvePracticeLevel(body.level);
+      const topic =
+        typeof body.topic === "string" && body.topic.trim()
+          ? body.topic.trim().slice(0, 120)
+          : "Free talk (any topic the learner prefers)";
+
+      instructions = buildLanguagePracticeInstructions({
+        targetLanguageName: language.label,
+        targetLanguageCode: language.code,
+        level,
+        topic,
+        nativeLanguageName: resolveNativeLanguageName(body.nativeLanguage),
+      });
+      config = {
+        voice: LANGUAGE_COACH_VOICES.voice,
+        geminiVoice: LANGUAGE_COACH_VOICES.geminiVoice,
+        firstMessage: "",
+        systemPrompt: instructions,
+      };
+      speechLanguage = language.speechCode;
+      targetLanguage = language.code;
+    } else {
+      config = isGenerate ? interviewDesigner : interviewer;
+
+      // Advanced preferences (generate flow only). Coerce to a safe shape; an
+      // empty/absent object leaves the instructions untouched.
+      const preferences: InterviewPreferences | undefined = isGenerate
+        ? {
+            interviewType: typeof body.preferences?.interviewType === "string" ? body.preferences.interviewType : undefined,
+            questionPreference:
+              typeof body.preferences?.questionPreference === "string"
+                ? body.preferences.questionPreference
+                : undefined,
+            resumeText:
+              typeof body.preferences?.resumeText === "string"
+                ? body.preferences.resumeText
+                : undefined,
+          }
+        : undefined;
+
+      instructions = buildInstructions(
+        config,
+        type === "generate" ? "generate" : "interview",
+        questions,
+        preferences
+      );
+    }
 
     if (provider === "gemini") {
       // The browser auto-detects a Live-capable model (models.list does not
@@ -198,9 +171,12 @@ export async function POST(request: Request) {
         model: process.env.NEXT_PUBLIC_GEMINI_LIVE_MODEL || undefined,
         instructions,
         voice: config.geminiVoice,
+        // Language practice: no interview-designer tool, plus speech hints.
         tools: isGenerate
           ? ({ function_declarations: [CREATE_INTERVIEW_DECL] } satisfies GeminiToolList)
           : undefined,
+        speechLanguage,
+        targetLanguage,
       };
       return Response.json(payload);
     }
@@ -215,6 +191,8 @@ export async function POST(request: Request) {
         tools: isGenerate
           ? ({ function_declarations: [CREATE_INTERVIEW_DECL] } satisfies GeminiToolList)
           : undefined,
+        speechLanguage,
+        targetLanguage,
       };
       return Response.json(payload);
     }
