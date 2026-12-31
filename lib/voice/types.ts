@@ -11,8 +11,22 @@
 export type VoiceProvider = "openai" | "gemini" | "groq";
 
 export interface VoiceSessionConfig {
-  type: "generate" | "interview";
+  type: "generate" | "interview" | "language";
   questions?: string[];
+}
+
+/**
+ * Provider-agnostic audio tap for live captions.
+ *
+ * Providers push 16 kHz mono chunks for each speaker; they know nothing about
+ * how (or whether) the audio is transcribed. Caption failures never affect
+ * the call itself.
+ */
+export type VoiceAudioChannel = "user" | "assistant";
+
+export interface VoiceAudioTap {
+  /** Receives a 16 kHz mono chunk for the given speaker. */
+  push(channel: VoiceAudioChannel, samples: Float32Array): void;
 }
 
 /**
@@ -33,6 +47,10 @@ export interface VoiceSetupPayload {
   tools?: GeminiToolList;
   /** OpenAI only */
   clientSecret?: string;
+  /** BCP-47 speech code used to select a TTS voice (language practice). */
+  speechLanguage?: string;
+  /** ISO-639-1 target language code used as a speech-recognition hint. */
+  targetLanguage?: string;
 }
 
 /** Gemini tools format: a list of `tools`, each with `function_declarations`. */
@@ -63,6 +81,12 @@ export interface VoiceSessionCallbacks {
   onFunctionCall: (name: string, args: string, callId?: string) => void;
   /** Non-fatal error surfaced to the UI. */
   onError: (message: string) => void;
+  /**
+   * Optional progress of assistant text for caption fallback. Used by
+   * providers whose assistant voice cannot be captured as audio (Groq's
+   * speechSynthesis): the text is revealed in step with playback.
+   */
+  onAssistantCaption?: (text: string) => void;
 }
 
 export interface VoiceSession {
@@ -72,4 +96,10 @@ export interface VoiceSession {
   sendToolResult(callId: string, result: unknown): void;
   /** Tear everything down (WebRTC / WebSocket / mic / audio graphs). */
   disconnect(): void;
+  /**
+   * Attach (or detach) a caption audio tap. Call before connect() so the
+   * provider can include capture in its single audio graph. Providers ignore
+   * this when no tap is attached.
+   */
+  setAudioTap?(tap: VoiceAudioTap | null): void;
 }

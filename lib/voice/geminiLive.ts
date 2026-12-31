@@ -1,8 +1,14 @@
 import type {
+  VoiceAudioChannel,
+  VoiceAudioTap,
   VoiceSession,
   VoiceSessionCallbacks,
   VoiceSetupPayload,
 } from "./types";
+import {
+  attachAudioCapture,
+  type AudioCaptureHandle,
+} from "../captions/audioCapture";
 
 /**
  * Gemini Live API (Multimodal Live / BidiGenerateContent) voice session.
@@ -142,6 +148,12 @@ export class GeminiLiveSession implements VoiceSession {
   private nextPlayTime = 0;
   private activeSources: AudioBufferSourceNode[] = [];
 
+  // Caption audio tap. Assistant capture listens to the shared playback bus
+  // (the scheduled audio the user actually hears).
+  private tap: VoiceAudioTap | null = null;
+  private outputBus: GainNode | null = null;
+  private captures: AudioCaptureHandle[] = [];
+
   constructor(payload: VoiceSetupPayload, cb: VoiceSessionCallbacks) {
     this.payload = payload;
     this.cb = cb;
@@ -152,6 +164,32 @@ export class GeminiLiveSession implements VoiceSession {
         "Missing NEXT_PUBLIC_GEMINI_API_KEY. Create a free key at https://aistudio.google.com/apikey and add it to .env.local."
       );
     }
+  }
+
+  setAudioTap(tap: VoiceAudioTap | null): void {
+    this.tap = tap;
+    if (!tap) {
+      for (const handle of this.captures) handle.disconnect();
+      this.captures = [];
+    }
+  }
+
+  private attachCapture(
+    ctx: AudioContext,
+    source: AudioNode,
+    channel: VoiceAudioChannel
+  ): void {
+    if (!this.tap) return;
+    void attachAudioCapture(ctx, source, (samples) => {
+      this.tap?.push(channel, samples);
+    }).then((handle) => {
+      if (!handle) return;
+      if (ctx !== this.inCtx && ctx !== this.outCtx) {
+        handle.disconnect();
+        return;
+      }
+      this.captures.push(handle);
+    });
   }
 
   async connect(): Promise<void> {
@@ -179,6 +217,8 @@ export class GeminiLiveSession implements VoiceSession {
     await this.inCtx.resume?.();
 
     this.sourceNode = this.inCtx.createMediaStreamSource(this.micStream);
+    // Reuse the existing microphone graph for the user caption channel.
+    this.attachCapture(this.inCtx, this.sourceNode, "user");
     // ScriptProcessor is deprecated but universally supported and simplest
     // for capturing mic frames; AudioWorklet would require a separate
     // publicly-served worklet module.
@@ -217,6 +257,12 @@ export class GeminiLiveSession implements VoiceSession {
     this.outCtx = new Ctx();
     await this.outCtx.resume?.();
     this.nextPlayTime = this.outCtx.currentTime;
+
+    // Single output bus: every scheduled chunk plays through it, and the
+    // assistant caption tap listens to exactly what the user hears.
+    this.outputBus = this.outCtx.createGain();
+    this.outputBus.connect(this.outCtx.destination);
+    this.attachCapture(this.outCtx, this.outputBus, "assistant");
 
     // 4. Connect, degrading the setup config if the model rejects part of
     //    it. Each attempt is a fresh WebSocket; the mic graph is reused.
@@ -706,7 +752,7 @@ export class GeminiLiveSession implements VoiceSession {
     buffer.copyToChannel(float32, 0);
     const src = this.outCtx.createBufferSource();
     src.buffer = buffer;
-    src.connect(this.outCtx.destination);
+    src.connect(this.outputBus ?? this.outCtx.destination);
     const startAt = Math.max(this.outCtx.currentTime, this.nextPlayTime);
     src.start(startAt);
     this.nextPlayTime = startAt + buffer.duration;
@@ -768,6 +814,14 @@ export class GeminiLiveSession implements VoiceSession {
     this.ready = false;
     this.attemptResolve = null;
     this.attemptReject = null;
+
+    this.setAudioTap(null);
+    try {
+      this.outputBus?.disconnect();
+    } catch {
+      /* ignore */
+    }
+    this.outputBus = null;
 
     try {
       this.processor?.disconnect();

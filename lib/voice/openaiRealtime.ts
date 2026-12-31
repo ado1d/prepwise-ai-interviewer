@@ -1,8 +1,14 @@
 import type {
+  VoiceAudioChannel,
+  VoiceAudioTap,
   VoiceSession,
   VoiceSessionCallbacks,
   VoiceSetupPayload,
 } from "./types";
+import {
+  attachAudioCapture,
+  type AudioCaptureHandle,
+} from "../captions/audioCapture";
 
 /**
  * Events received over the OpenAI Realtime data channel (subset we use).
@@ -39,9 +45,42 @@ export class OpenAIRealtimeSession implements VoiceSession {
   private stream: MediaStream | null = null;
   private audioEl: HTMLAudioElement | null = null;
 
+  // Caption audio tap: one Web Audio graph handles remote playback + both taps.
+  private tap: VoiceAudioTap | null = null;
+  private captureCtx: AudioContext | null = null;
+  private captures: AudioCaptureHandle[] = [];
+  private micSource: MediaStreamAudioSourceNode | null = null;
+  private remoteSource: MediaStreamAudioSourceNode | null = null;
+
   constructor(payload: VoiceSetupPayload, cb: VoiceSessionCallbacks) {
     this.payload = payload;
     this.cb = cb;
+  }
+
+  setAudioTap(tap: VoiceAudioTap | null): void {
+    this.tap = tap;
+    if (!tap) {
+      for (const handle of this.captures) handle.disconnect();
+      this.captures = [];
+    }
+  }
+
+  private attachCapture(
+    ctx: AudioContext,
+    source: AudioNode,
+    channel: VoiceAudioChannel
+  ): void {
+    if (!this.tap) return;
+    void attachAudioCapture(ctx, source, (samples) => {
+      this.tap?.push(channel, samples);
+    }).then((handle) => {
+      if (!handle) return;
+      if (this.captureCtx !== ctx) {
+        handle.disconnect();
+        return;
+      }
+      this.captures.push(handle);
+    });
   }
 
   async connect(): Promise<void> {
@@ -54,6 +93,32 @@ export class OpenAIRealtimeSession implements VoiceSession {
     const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
     this.stream = stream;
 
+    // Caption/output audio graph. Remote playback is routed through this one
+    // graph so assistant audio is played exactly once and can be tapped.
+    let captureCtx: AudioContext | null = null;
+    try {
+      const Ctx: typeof AudioContext =
+        window.AudioContext ||
+        (window as unknown as { webkitAudioContext: typeof AudioContext })
+          .webkitAudioContext;
+      captureCtx = new Ctx();
+      this.captureCtx = captureCtx;
+      await captureCtx.resume?.();
+    } catch (error) {
+      console.warn("Web Audio unavailable, using media element playback:", error);
+      captureCtx = null;
+      this.captureCtx = null;
+    }
+
+    if (captureCtx) {
+      try {
+        this.micSource = captureCtx.createMediaStreamSource(stream);
+        this.attachCapture(captureCtx, this.micSource, "user");
+      } catch (error) {
+        console.warn("Microphone caption tap unavailable:", error);
+      }
+    }
+
     // 2. Peer connection: send mic audio, receive the assistant's audio
     const pc = new RTCPeerConnection();
     this.pc = pc;
@@ -65,7 +130,26 @@ export class OpenAIRealtimeSession implements VoiceSession {
     this.audioEl = audioEl;
 
     pc.ontrack = (event) => {
-      audioEl.srcObject = event.streams[0];
+      const remoteStream = event.streams[0];
+      if (!remoteStream) return;
+
+      if (captureCtx) {
+        try {
+          const source = captureCtx.createMediaStreamSource(remoteStream);
+          this.remoteSource = source;
+          // Play once through the graph; the tap only listens to it.
+          source.connect(captureCtx.destination);
+          this.attachCapture(captureCtx, source, "assistant");
+          return;
+        } catch (error) {
+          console.warn(
+            "Falling back to media element playback for assistant audio:",
+            error
+          );
+        }
+      }
+
+      audioEl.srcObject = remoteStream;
       audioEl.play().catch(() => {
         /* autoplay can throw if the user hasn't interacted yet */
       });
@@ -210,6 +294,26 @@ export class OpenAIRealtimeSession implements VoiceSession {
       this.pc.close();
       this.pc = null;
     }
+
+    this.setAudioTap(null);
+    try {
+      this.micSource?.disconnect();
+    } catch {
+      /* ignore */
+    }
+    this.micSource = null;
+    try {
+      this.remoteSource?.disconnect();
+    } catch {
+      /* ignore */
+    }
+    this.remoteSource = null;
+    try {
+      this.captureCtx?.close();
+    } catch {
+      /* ignore */
+    }
+    this.captureCtx = null;
 
     if (this.audioEl) {
       this.audioEl.srcObject = null;

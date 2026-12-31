@@ -1,8 +1,14 @@
 import type {
+  VoiceAudioChannel,
+  VoiceAudioTap,
   VoiceSession,
   VoiceSessionCallbacks,
   VoiceSetupPayload,
 } from "./types";
+import {
+  attachAudioCapture,
+  type AudioCaptureHandle,
+} from "../captions/audioCapture";
 
 /**
  * Groq-powered voice session.
@@ -76,12 +82,46 @@ export class GroqVoiceSession implements VoiceSession {
 
   private disconnected = false;
 
+  // Caption audio tap (microphone only). The assistant's speechSynthesis
+  // audio cannot be captured, so its captions use streamed text instead.
+  private tap: VoiceAudioTap | null = null;
+  private captures: AudioCaptureHandle[] = [];
+  private captionSpoken = "";
+  // Voice matched to the requested speech language (language practice).
+  private speechVoice: SpeechSynthesisVoice | null = null;
+
   constructor(payload: VoiceSetupPayload, cb: VoiceSessionCallbacks) {
     this.payload = payload;
     this.cb = cb;
     this.systemPrompt = payload.instructions || "";
     this.tools = payload.tools;
     this.messages = [{ role: "system", content: this.systemPrompt }];
+  }
+
+  setAudioTap(tap: VoiceAudioTap | null): void {
+    this.tap = tap;
+    if (!tap) {
+      for (const handle of this.captures) handle.disconnect();
+      this.captures = [];
+    }
+  }
+
+  private attachCapture(
+    ctx: AudioContext,
+    source: AudioNode,
+    channel: VoiceAudioChannel
+  ): void {
+    if (!this.tap) return;
+    void attachAudioCapture(ctx, source, (samples) => {
+      this.tap?.push(channel, samples);
+    }).then((handle) => {
+      if (!handle) return;
+      if (ctx !== this.audioContext) {
+        handle.disconnect();
+        return;
+      }
+      this.captures.push(handle);
+    });
   }
 
   async connect(): Promise<void> {
@@ -100,6 +140,19 @@ export class GroqVoiceSession implements VoiceSession {
       }
     }
 
+    // Pick a TTS voice for the requested speech language (if any). When the
+    // OS has no matching voice, surface a clear notice instead of silently
+    // speaking the target language with an English voice.
+    const speechLanguage = this.payload.speechLanguage;
+    if (speechLanguage) {
+      this.speechVoice = pickSpeechVoice(this.voices, speechLanguage);
+      if (!this.speechVoice) {
+        this.cb.onError(
+          `No ${speechLanguage} text-to-speech voice is installed in this browser, so the coach's pronunciation may sound wrong. For best results use the OpenAI or Gemini voice provider, or install a ${speechLanguage} voice in your system settings.`
+        );
+      }
+    }
+
     // Mic + input graph.
     this.micStream = await navigator.mediaDevices.getUserMedia({ audio: true });
     const Ctx: typeof AudioContext =
@@ -110,6 +163,8 @@ export class GroqVoiceSession implements VoiceSession {
     await this.audioContext.resume?.();
 
     this.sourceNode = this.audioContext.createMediaStreamSource(this.micStream);
+    // Reuse the existing microphone graph for the user caption channel.
+    this.attachCapture(this.audioContext, this.sourceNode, "user");
     this.processor = this.audioContext.createScriptProcessor(4096, 1, 1);
     this.processor.onaudioprocess = (event) => this.processAudio(event);
     this.sourceNode.connect(this.processor);
@@ -175,6 +230,10 @@ export class GroqVoiceSession implements VoiceSession {
 
     const form = new FormData();
     form.append("file", wav, "audio.wav");
+    // Language practice: hint Whisper with the target language.
+    if (this.payload.targetLanguage) {
+      form.append("language", this.payload.targetLanguage);
+    }
 
     try {
       const res = await fetch("/api/groq-voice/transcribe", {
@@ -211,6 +270,8 @@ export class GroqVoiceSession implements VoiceSession {
   private async runAssistantTurn() {
     if (this.disconnected) return;
     this.listening = false;
+    this.captionSpoken = "";
+    this.cb.onAssistantCaption?.("");
     this.cb.onSpeakingStart();
     this.speakingStarted = true;
 
@@ -344,11 +405,24 @@ export class GroqVoiceSession implements VoiceSession {
       }
       const utter = new SpeechSynthesisUtterance(text);
       const voice =
+        this.speechVoice ||
         this.voices.find((v) => v.lang === "en-US") ||
         this.voices.find((v) => v.lang.startsWith("en")) ||
         this.voices[0];
       if (voice) utter.voice = voice;
+      if (this.payload.speechLanguage) {
+        utter.lang =
+          this.speechVoice?.lang || this.payload.speechLanguage;
+      }
       utter.rate = 1;
+      // Text fallback captions: reveal each sentence as its playback starts
+      // so captions stay in step with speechSynthesis.
+      utter.onstart = () => {
+        this.captionSpoken = this.captionSpoken
+          ? `${this.captionSpoken} ${text}`
+          : text;
+        this.cb.onAssistantCaption?.(this.captionSpoken);
+      };
       utter.onend = () => resolve();
       utter.onerror = () => resolve();
       window.speechSynthesis.speak(utter);
@@ -380,6 +454,7 @@ export class GroqVoiceSession implements VoiceSession {
   disconnect(): void {
     this.disconnected = true;
     this.listening = false;
+    this.setAudioTap(null);
 
     if (this.silenceTimer) {
       clearTimeout(this.silenceTimer);
@@ -417,6 +492,28 @@ export class GroqVoiceSession implements VoiceSession {
 }
 
 /* ----------------------------- audio helpers ----------------------------- */
+
+/**
+ * Find the best available SpeechSynthesis voice for a BCP-47 language code
+ * (e.g. "ja-JP"). Prefers an exact match, then the same language prefix.
+ */
+function pickSpeechVoice(
+  voices: SpeechSynthesisVoice[],
+  speechLanguage: string
+): SpeechSynthesisVoice | null {
+  const wanted = speechLanguage.trim().toLowerCase();
+  if (!wanted) return null;
+  const base = wanted.split("-")[0];
+
+  return (
+    voices.find((voice) => voice.lang.toLowerCase() === wanted) ??
+    voices.find((voice) => {
+      const lang = voice.lang.toLowerCase();
+      return lang === base || lang.startsWith(`${base}-`);
+    }) ??
+    null
+  );
+}
 
 function computeRMS(input: Float32Array): number {
   let sum = 0;

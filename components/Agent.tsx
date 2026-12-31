@@ -1,11 +1,23 @@
 "use client";
 
 import Image from "next/image";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useReducer, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 
 import { cn } from "@/lib/utils";
 import { createFeedback } from "@/lib/actions/general.action";
+import CaptionPanel from "@/components/CaptionPanel";
+import { CaptionEngine } from "@/lib/captions/engine";
+import {
+  CAPTION_LANGUAGES,
+  CAPTION_LANGUAGE_STORAGE_KEY,
+  DEFAULT_CAPTION_LANGUAGE,
+  resolveCaptionLanguage,
+} from "@/lib/captions/languages";
+import {
+  captionReducer,
+  initialCaptionState,
+} from "@/lib/captions/reducer";
 import {
   DEFAULT_VOICE_PROVIDER,
   createVoiceSession,
@@ -51,8 +63,16 @@ const Agent = ({
   const [isSpeaking, setIsSpeaking] = useState(false);
   const [lastMessage, setLastMessage] = useState<string>("");
   const [provider, setProvider] = useState<VoiceProvider>(DEFAULT_VOICE_PROVIDER);
+  const [captionState, dispatchCaption] = useReducer(
+    captionReducer,
+    initialCaptionState
+  );
+  const [captionLanguage, setCaptionLanguage] = useState<string>(
+    DEFAULT_CAPTION_LANGUAGE
+  );
 
   const sessionRef = useRef<VoiceSession | null>(null);
+  const captionEngineRef = useRef<CaptionEngine | null>(null);
 
   const messagesRef = useRef<SavedMessage[]>([]);
   const callStatusRef = useRef<CallStatus>(CallStatus.INACTIVE);
@@ -95,11 +115,31 @@ const Agent = ({
     }
   }, [provider]);
 
-  // Clean up the voice session when the component unmounts.
+  // Restore the last-used caption language.
+  useEffect(() => {
+    const saved =
+      typeof window !== "undefined"
+        ? window.localStorage.getItem(CAPTION_LANGUAGE_STORAGE_KEY)
+        : null;
+    if (saved) setCaptionLanguage(resolveCaptionLanguage(saved).code);
+  }, []);
+
+  useEffect(() => {
+    if (typeof window !== "undefined") {
+      window.localStorage.setItem(
+        CAPTION_LANGUAGE_STORAGE_KEY,
+        captionLanguage
+      );
+    }
+  }, [captionLanguage]);
+
+  // Clean up the voice session and captions when the component unmounts.
   useEffect(() => {
     return () => {
       sessionRef.current?.disconnect();
       sessionRef.current = null;
+      captionEngineRef.current?.stop();
+      captionEngineRef.current = null;
     };
   }, []);
 
@@ -165,6 +205,11 @@ const Agent = ({
     }
   };
 
+  const stopCaptions = () => {
+    captionEngineRef.current?.stop();
+    captionEngineRef.current = null;
+  };
+
   const handleCall = async () => {
     if (
       callStatus === CallStatus.CONNECTING ||
@@ -181,6 +226,7 @@ const Agent = ({
     processedCallsRef.current = new Set();
     newInterviewIdRef.current = null;
     navigateAfterResponseRef.current = false;
+    dispatchCaption({ type: "reset" });
 
     try {
       // 1. Ask our server for the provider-specific setup payload.
@@ -204,11 +250,35 @@ const Agent = ({
 
       const payload = (await sessionResponse.json()) as VoiceSetupPayload;
 
-      // 2. Build the provider session with the callbacks that drive the UI.
+      // 2. Start the caption engine (non-blocking: captions never gate the
+      //    call; failures surface as an "unavailable" state).
+      stopCaptions();
+      const captionEngine = new CaptionEngine({
+        language: resolveCaptionLanguage(captionLanguage),
+        onEvent: (event) => dispatchCaption(event),
+        onStatus: (status) => dispatchCaption({ type: "status", ...status }),
+      });
+      captionEngineRef.current = captionEngine;
+      void captionEngine.start();
+
+      // 3. Build the provider session with the callbacks that drive the UI.
+      //    Provider transcripts remain the source of truth: they settle the
+      //    caption line and are the only text saved for feedback.
       const session = createVoiceSession(provider, payload, {
-        onUserMessage: (text) => addMessage("user", text),
-        onAssistantMessage: (text) => addMessage("assistant", text),
-        onSpeakingStart: () => setIsSpeaking(true),
+        onUserMessage: (text) => {
+          addMessage("user", text);
+          captionEngine.finalize("user");
+          dispatchCaption({ type: "final", channel: "user", text });
+        },
+        onAssistantMessage: (text) => {
+          addMessage("assistant", text);
+          captionEngine.finalize("assistant");
+          dispatchCaption({ type: "final", channel: "assistant", text });
+        },
+        onSpeakingStart: () => {
+          setIsSpeaking(true);
+          captionEngine.resume("assistant");
+        },
         onSpeakingEnd: () => {
           setIsSpeaking(false);
           if (navigateAfterResponseRef.current) {
@@ -217,25 +287,39 @@ const Agent = ({
             if (target) {
               setCallStatus(CallStatus.FINISHED);
               sessionRef.current?.disconnect();
+              sessionRef.current = null;
+              stopCaptions();
               router.push(`/interview/${target}`);
             }
           }
         },
-        onInterrupted: () => setIsSpeaking(false),
+        onInterrupted: () => {
+          setIsSpeaking(false);
+          captionEngine.interrupt("assistant");
+          dispatchCaption({ type: "interrupt", channel: "assistant" });
+        },
         onFunctionCall: (name, args, callId) =>
           handleCreateInterviewCall(name, args, callId),
         onError: (message) => console.error("Voice error:", message),
+        onAssistantCaption: (text) =>
+          dispatchCaption({ type: "fallback", channel: "assistant", text }),
       });
 
+      // 4. Attach the caption tap before connecting so providers can include
+      //    capture in their single audio graph.
+      session.setAudioTap?.({
+        push: (channel, samples) => captionEngine.pushAudio(channel, samples),
+      });
       sessionRef.current = session;
 
-      // 3. Establish the connection (WebRTC handshake / WebSocket setup).
+      // 5. Establish the connection (WebRTC handshake / WebSocket setup).
       await session.connect();
       setCallStatus(CallStatus.ACTIVE);
     } catch (error) {
       console.error("Failed to start call:", error);
       sessionRef.current?.disconnect();
       sessionRef.current = null;
+      stopCaptions();
       setCallStatus(CallStatus.INACTIVE);
 
       const message =
@@ -258,6 +342,7 @@ const Agent = ({
     setCallStatus(CallStatus.FINISHED);
     sessionRef.current?.disconnect();
     sessionRef.current = null;
+    stopCaptions();
   };
 
   // When the call ends: save feedback and go to the feedback page
@@ -330,6 +415,11 @@ const Agent = ({
         </div>
       </div>
 
+      {/* Live captions (display aid only — never saved to feedback) */}
+      {callStatus !== CallStatus.INACTIVE && (
+        <CaptionPanel state={captionState} />
+      )}
+
       {/* Provider switch */}
       <div className="w-full flex justify-center mt-4">
         <div
@@ -355,6 +445,28 @@ const Agent = ({
             </button>
           ))}
         </div>
+      </div>
+
+      {/* Caption language (applies to the next call) */}
+      <div className="w-full flex justify-center mt-3">
+        <label className="inline-flex items-center gap-2 text-xs text-light-100">
+          <span className="uppercase tracking-wide text-light-100/70">
+            Captions
+          </span>
+          <select
+            aria-label="Caption language"
+            value={captionLanguage}
+            disabled={toggleDisabled}
+            onChange={(event) => setCaptionLanguage(event.target.value)}
+            className="rounded-full border border-input bg-dark-200 px-3 py-1.5 text-xs text-light-100 disabled:cursor-not-allowed disabled:opacity-50"
+          >
+            {CAPTION_LANGUAGES.map((language) => (
+              <option key={language.code} value={language.code}>
+                {language.label}
+              </option>
+            ))}
+          </select>
+        </label>
       </div>
 
       {messages.length > 0 && (
